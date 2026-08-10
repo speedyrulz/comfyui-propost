@@ -5,6 +5,22 @@ A set of custom ComfyUI nodes for performing basic post-processing effects. Thes
 ![ComfyUI Screenshot using Pro Post](./examples/propost.jpg)
 
 
+## GPU acceleration
+
+All five nodes run their maths as batched `torch` operations on whatever device ComfyUI is
+using, so on a CUDA build they run on the GPU. There is nothing to configure: the device
+comes from `comfy.model_management.get_torch_device()`, so `--cpu` and friends are
+respected, and a node that runs out of VRAM falls back to the CPU on its own.
+
+Images are handed back to ComfyUI on the CPU, as usual.
+
+A couple of notes:
+
+- Grain noise is always drawn with a CPU generator before being moved to the GPU, so a
+  given seed produces the same grain regardless of which device the node ran on.
+- The grain mask cache lives in memory now rather than as PNGs in the temp directory.
+
+
 ## Installation
 
 The easiest way is using the [ComfyUI Manager](https://github.com/ltdrdata/ComfyUI-Manager) to install this package. Just search for `propost` and click install.

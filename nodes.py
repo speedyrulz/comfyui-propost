@@ -1,17 +1,12 @@
-import sys
+import math
 import os
-import cv2
+
 import torch
-import numpy as np
 import folder_paths
+from .utils import device as device_utils
 from .utils import processing as processing_utils
 from .utils import loading as loading_utils
-
-# Get the directory of the current file and add it to the system path
-current_file_directory = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(current_file_directory)
-
-import filmgrainer.filmgrainer as filmgrainer
+from .filmgrainer import filmgrainer
 
 # Create the directory for the LUTs
 dir_luts = os.path.join(folder_paths.models_dir, "luts")
@@ -22,7 +17,7 @@ folder_paths.folder_names_and_paths["luts"] = ([dir_luts], set(['.cube']))
 class ProPostVignette:
     def __init__(self):
         pass
-    
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -48,73 +43,58 @@ class ProPostVignette:
                 }),
             },
         }
- 
+
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ()
- 
+
     FUNCTION = "vignette_image"
- 
+
     #OUTPUT_NODE = False
- 
+
     CATEGORY = "Pro Post/Camera Effects"
- 
+
     def vignette_image(self, image: torch.Tensor, intensity: float, center_x: float, center_y: float):
-        batch_size, height, width, _ = image.shape
-        result = torch.zeros_like(image)
-
         if intensity == 0:
-            return image
+            return (image,)
 
-        # Generate the vignette for each image in the batch
-        # Create linear space but centered around the provided center point ratios
-        x = np.linspace(-1, 1, width)
-        y = np.linspace(-1, 1, height)
-        X, Y = np.meshgrid(x - (2 * center_x - 1), y - (2 * center_y - 1))
-        
-        # Calculate distances to the furthest corner
-        distances_to_corners = [
-            np.sqrt((0 - center_x) ** 2 + (0 - center_y) ** 2),
-            np.sqrt((1 - center_x) ** 2 + (0 - center_y) ** 2),
-            np.sqrt((0 - center_x) ** 2 + (1 - center_y) ** 2),
-            np.sqrt((1 - center_x) ** 2 + (1 - center_y) ** 2)
-        ]
-        max_distance_to_corner = np.max(distances_to_corners)
-
-        radius = np.sqrt(X ** 2 + Y ** 2)
-        radius = radius / (max_distance_to_corner * np.sqrt(2))  # Normalize radius
-        opacity = np.clip(intensity, 0, 1)
-        vignette = 1 - radius * opacity
-
-        for b in range(batch_size):
-            tensor_image = image[b].numpy()
-
-            # Apply vignette
-            vignette_image = self.apply_vignette(tensor_image, vignette)
-
-            tensor = torch.from_numpy(vignette_image).unsqueeze(0)
-            result[b] = tensor
-
+        result = device_utils.run_on_device(
+            self.apply_vignette, image, intensity, center_x, center_y
+        )
         return (result,)
 
-    def apply_vignette(self, image, vignette):
-        # If image needs to be normalized (0-1 range)
-        needs_normalization = image.max() > 1
-        if needs_normalization:
-            image = image.astype(np.float32) / 255
-        
-        final_image = np.clip(image * vignette[..., np.newaxis], 0, 1)
-        
-        if needs_normalization:
-            final_image = (final_image * 255).astype(np.uint8)
+    @torch.no_grad()
+    def apply_vignette(self, device, image, intensity, center_x, center_y):
+        img = processing_utils.image_to_bchw(image, device)
+        _, _, height, width = img.shape
 
-        return final_image
+        # Create linear space but centered around the provided center point ratios
+        x = torch.linspace(-1, 1, width, device=device) - (2 * center_x - 1)
+        y = torch.linspace(-1, 1, height, device=device) - (2 * center_y - 1)
+        Y, X = torch.meshgrid(y, x, indexing="ij")
+
+        # Calculate distances to the furthest corner
+        max_distance_to_corner = max(
+            math.sqrt((corner_x - center_x) ** 2 + (corner_y - center_y) ** 2)
+            for corner_x in (0, 1)
+            for corner_y in (0, 1)
+        )
+
+        radius = torch.sqrt(X ** 2 + Y ** 2)
+        radius = radius / (max_distance_to_corner * math.sqrt(2))  # Normalize radius
+        opacity = min(max(intensity, 0.0), 1.0)
+        vignette = 1 - radius * opacity
+
+        img = torch.clamp(img * vignette, 0, 1)
+
+        return processing_utils.bchw_to_image(img)
+
 
 class ProPostFilmGrain:
     grain_types = ["Fine", "Fine Simple", "Coarse", "Coarser"]
 
     def __init__(self):
         pass
-    
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -172,47 +152,48 @@ class ProPostFilmGrain:
                 }),
             },
         }
- 
+
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ()
- 
+
     FUNCTION = "filmgrain_image"
- 
+
     #OUTPUT_NODE = False
- 
+
     CATEGORY = "Pro Post/Camera Effects"
- 
+
     def filmgrain_image(self, image: torch.Tensor, gray_scale: bool, grain_type: str, grain_sat: float, grain_power: float, shadows: float, highs: float, scale: float, sharpen: int, src_gamma: float, seed: int):
-        batch_size, height, width, _ = image.shape
-        result = torch.zeros_like(image)
-
         # find index of grain_type
-        grain_type_index = self.grain_types.index(grain_type) + 1;
+        grain_type_index = self.grain_types.index(grain_type) + 1
 
-
-        for b in range(batch_size):
-            tensor_image = image[b].numpy()
-
-            # Apply vignette
-            vignette_image = self.apply_filmgrain(tensor_image, gray_scale, grain_type_index, grain_sat, grain_power, shadows, highs, scale, sharpen, src_gamma, seed+b)
-
-            tensor = torch.from_numpy(vignette_image).unsqueeze(0)
-            result[b] = tensor
-
+        result = device_utils.run_on_device(
+            self.apply_filmgrain, image, gray_scale, grain_type_index, grain_sat,
+            grain_power, shadows, highs, scale, sharpen, src_gamma, seed
+        )
         return (result,)
 
-    def apply_filmgrain(self, image, gray_scale, grain_type, grain_sat, grain_power, shadows, highs, scale, sharpen, src_gamma, seed):
-        out_image = filmgrainer.process(image, scale, src_gamma, 
-            grain_power, shadows, highs, grain_type, 
-            grain_sat, gray_scale, sharpen, seed)
-        
-        return out_image
+    @torch.no_grad()
+    def apply_filmgrain(self, device, image, gray_scale, grain_type, grain_sat, grain_power, shadows, highs, scale, sharpen, src_gamma, seed):
+        img = image.to(device=device, dtype=torch.float32)
+        result = torch.empty_like(img)
+
+        # Each image in the batch gets its own seed, so they each need their own
+        # grain mask - hence the loop. Everything inside it is batched GPU work.
+        for b in range(img.shape[0]):
+            result[b:b + 1] = filmgrainer.process(
+                img[b:b + 1], scale, src_gamma,
+                grain_power, shadows, highs, grain_type,
+                grain_sat, gray_scale, sharpen, seed + b,
+                device=device
+            )
+
+        return result.to(device="cpu", dtype=torch.float32)
 
 
 class ProPostRadialBlur:
     def __init__(self):
         pass
-    
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -249,65 +230,54 @@ class ProPostRadialBlur:
                 }),
             },
         }
- 
+
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ()
- 
-    FUNCTION = "radialblur_image"
- 
-    #OUTPUT_NODE = False
- 
-    CATEGORY = "Pro Post/Blur Effects"
- 
-    def radialblur_image(self, image: torch.Tensor, blur_strength: float, center_x: float, center_y:float, focus_spread:float, steps: int):
-        batch_size, height, width, _ = image.shape
-        result = torch.zeros_like(image)
 
-        # Generate the vignette for each image in the batch
+    FUNCTION = "radialblur_image"
+
+    #OUTPUT_NODE = False
+
+    CATEGORY = "Pro Post/Blur Effects"
+
+    def radialblur_image(self, image: torch.Tensor, blur_strength: float, center_x: float, center_y:float, focus_spread:float, steps: int):
+        result = device_utils.run_on_device(
+            self.apply_radialblur, image, blur_strength, center_x, center_y, focus_spread, steps
+        )
+        return (result,)
+
+    @torch.no_grad()
+    def apply_radialblur(self, device, image, blur_strength, center_x, center_y, focus_spread, steps):
+        img = processing_utils.image_to_bchw(image, device)
+        batch_size, _, height, width = img.shape
+
         c_x, c_y = int(width * center_x), int(height * center_y)
 
         # Calculate distances to all corners from the center
-        distances_to_corners = [
-            np.sqrt((c_x - 0)**2 + (c_y - 0)**2),
-            np.sqrt((c_x - width)**2 + (c_y - 0)**2),
-            np.sqrt((c_x - 0)**2 + (c_y - height)**2),
-            np.sqrt((c_x - width)**2 + (c_y - height)**2)
-        ]
-        max_distance_to_corner = max(distances_to_corners)
+        max_distance_to_corner = max(
+            math.sqrt((c_x - corner_x) ** 2 + (c_y - corner_y) ** 2)
+            for corner_x in (0, width)
+            for corner_y in (0, height)
+        )
 
         # Create and adjust radial mask
-        X, Y = np.meshgrid(np.arange(width) - c_x, np.arange(height) - c_y)
-        radial_mask = np.sqrt(X**2 + Y**2) / max_distance_to_corner
+        x = torch.arange(width, device=device, dtype=torch.float32) - c_x
+        y = torch.arange(height, device=device, dtype=torch.float32) - c_y
+        Y, X = torch.meshgrid(y, x, indexing="ij")
+        radial_mask = torch.sqrt(X ** 2 + Y ** 2) / max(max_distance_to_corner, 1e-8)
+        radial_mask = radial_mask.unsqueeze(0).expand(batch_size, -1, -1)
 
-        for b in range(batch_size):
-            tensor_image = image[b].numpy()
+        img = processing_utils.apply_progressive_blur(
+            img, radial_mask, blur_strength, steps, focus_spread
+        )
 
-            # Apply blur
-            blur_image = self.apply_radialblur(tensor_image, blur_strength, radial_mask, focus_spread, steps)
-
-            tensor = torch.from_numpy(blur_image).unsqueeze(0)
-            result[b] = tensor
-
-        return (result,)
-
-    def apply_radialblur(self, image, blur_strength, radial_mask, focus_spread, steps):
-        needs_normalization = image.max() > 1
-        if needs_normalization:
-            image = image.astype(np.float32) / 255
-
-        blurred_images = processing_utils.generate_blurred_images(image, blur_strength, steps, focus_spread)
-        final_image = processing_utils.apply_blurred_images(image, blurred_images, radial_mask)
-
-        if needs_normalization:
-            final_image = np.clip(final_image * 255, 0, 255).astype(np.uint8)
-
-        return np.clip(final_image, 0, 1)
+        return processing_utils.bchw_to_image(torch.clamp(img, 0, 1))
 
 
 class ProPostDepthMapBlur:
     def __init__(self):
         pass
-    
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -351,10 +321,10 @@ class ProPostDepthMapBlur:
                 }),
             },
         }
- 
+
     RETURN_TYPES = ("IMAGE","MASK")
     RETURN_NAMES = ()
- 
+
     FUNCTION = "depthblur_image"
     DESCRIPTION = """
     blur_strength: Represents the blur strength. This parameter controls the overall intensity of the blur effect; the higher the value, the more blurred the image becomes.
@@ -366,75 +336,69 @@ class ProPostDepthMapBlur:
     steps: Represents the number of steps in the blur process. This parameter determines the calculation precision of the blur effect; the more steps, the finer the blur effect, but this also increases the computational load.
 
     focal_range: Represents the focal range. This parameter is used to adjust the depth range within the focal depth that remains sharp; the larger the value, the wider the area around the focal depth that remains sharp.
-    
+
     mask_blur: Represents the mask blur strength for blurring the depth map. This parameter controls the intensity of the depth map's blur treatment, used for preprocessing the depth map before calculating the final blur effect, to achieve a more natural blur transition.
     """
     #OUTPUT_NODE = False
- 
+
     CATEGORY = "Pro Post/Blur Effects"
- 
+
     def depthblur_image(self, image: torch.Tensor, depth_map: torch.Tensor, blur_strength: float, focal_depth: float, focus_spread:float, steps: int, focal_range: float, mask_blur: int):
-        batch_size, height, width, _ = image.shape
-        image_result = torch.zeros_like(image)
-        mask_result = torch.zeros((batch_size, height, width), dtype=torch.float32)
+        return device_utils.run_on_device(
+            self.apply_depthblur, image, depth_map, blur_strength, focal_depth,
+            focus_spread, steps, focal_range, mask_blur
+        )
 
-        for b in range(batch_size):
-            tensor_image = image[b].numpy()
-            tensor_image_depth = depth_map[b].numpy()
+    @torch.no_grad()
+    def apply_depthblur(self, device, image, depth_map, blur_strength, focal_depth, focus_spread, steps, focal_range, mask_blur):
+        img = processing_utils.image_to_bchw(image, device)
+        depth = processing_utils.image_to_bchw(depth_map, device)
 
-            # Apply blur
-            blur_image,depth_mask = self.apply_depthblur(tensor_image, tensor_image_depth, blur_strength, focal_depth, focus_spread, steps, focal_range, mask_blur)
-
-            tensor_image = torch.from_numpy(blur_image).unsqueeze(0)
-            tensor_mask = torch.from_numpy(depth_mask).unsqueeze(0)
-
-            image_result[b] = tensor_image
-            mask_result[b] = tensor_mask
-
-        return (image_result,mask_result)
-
-    def apply_depthblur(self, image, depth_map, blur_strength, focal_depth, focus_spread, steps, focal_range, mask_blur):
-        # Normalize the input image if needed
-        needs_normalization = image.max() > 1
-        if needs_normalization:
-            image = image.astype(np.float32) / 255
+        # A single depth map can drive a whole batch
+        if depth.shape[0] == 1 and img.shape[0] > 1:
+            depth = depth.expand(img.shape[0], -1, -1, -1)
 
         # Normalize the depth map if needed
-        depth_map = depth_map.astype(np.float32) / 255 if depth_map.max() > 1 else depth_map
+        if depth.max() > 1:
+            depth = depth / 255
 
         # Resize depth map to match the image dimensions
-        depth_map_resized = cv2.resize(depth_map, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_LINEAR)
-        if len(depth_map_resized.shape) > 2:
-            depth_map_resized = cv2.cvtColor(depth_map_resized, cv2.COLOR_BGR2GRAY)
+        depth = processing_utils.resize_bilinear(depth, img.shape[2], img.shape[3])
+        if depth.shape[1] > 1:
+            depth_mask = processing_utils.to_grayscale(depth[:, :3])
+        else:
+            depth_mask = depth.squeeze(1)
 
         # Adjust the depth map based on the focal plane
-        depth_mask = np.abs(depth_map_resized - focal_depth)
-        depth_mask = np.clip(depth_mask / np.max(depth_mask), 0, 1)
+        depth_mask = torch.abs(depth_mask - focal_depth)
+        peak = depth_mask.amax(dim=(1, 2), keepdim=True).clamp(min=1e-8)
+        depth_mask = torch.clamp(depth_mask / peak, 0, 1)
 
         # Process the depth_mask
-        depth_mask[depth_mask < focal_range] = 0
-        depth_mask[depth_mask >= focal_range] = (depth_mask[depth_mask >= focal_range] - focal_range) / (1 - focal_range)
+        depth_mask = torch.where(
+            depth_mask < focal_range,
+            torch.zeros_like(depth_mask),
+            (depth_mask - focal_range) / max(1 - focal_range, 1e-8),
+        )
 
         # Apply mask blur
-        depth_mask = cv2.GaussianBlur(depth_mask, (mask_blur, mask_blur), 0)
+        depth_mask = processing_utils.gaussian_blur(depth_mask.unsqueeze(1), mask_blur).squeeze(1)
 
-        # Generate blurred versions of the image
-        blurred_images = processing_utils.generate_blurred_images(image, blur_strength, steps, focus_spread)
+        # Blend progressively blurred versions of the image using the depth mask
+        img = processing_utils.apply_progressive_blur(
+            img, depth_mask, blur_strength, steps, focus_spread
+        )
 
-        # Use the adjusted depth map as a mask for applying blurred images
-        final_image = processing_utils.apply_blurred_images(image, blurred_images, depth_mask)
-
-        # Convert back to original range if the image was normalized
-        if needs_normalization:
-            final_image = np.clip(final_image * 255, 0, 255).astype(np.uint8)
-
-        return final_image, depth_mask
+        return (
+            processing_utils.bchw_to_image(torch.clamp(img, 0, 1)),
+            depth_mask.to(device="cpu", dtype=torch.float32),
+        )
 
 
 class ProPostApplyLUT:
     def __init__(self):
         pass
-    
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -452,64 +416,55 @@ class ProPostApplyLUT:
                 }),
             },
         }
- 
+
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ()
- 
+
     FUNCTION = "lut_image"
- 
+
     #OUTPUT_NODE = False
- 
+
     CATEGORY = "Pro Post/Color Grading"
- 
+
     def lut_image(self, image: torch.Tensor, lut_name, strength: float, log: bool):
-        batch_size, height, width, _ = image.shape
-        result = torch.zeros_like(image)
+        if strength == 0:
+            return (image,)
 
         # Read the LUT
         lut_path = os.path.join(dir_luts, lut_name)
         lut = loading_utils.read_lut(lut_path, clip=True)
 
-        for b in range(batch_size):
-            tensor_image = image[b].numpy()
-
-            # Apply LUT
-            lut_image = self.apply_lut(tensor_image, lut, strength, log)
-
-            tensor = torch.from_numpy(lut_image).unsqueeze(0)
-            result[b] = tensor
-
+        result = device_utils.run_on_device(self.apply_lut, image, lut, strength, log)
         return (result,)
 
-    def apply_lut(self, image, lut, strength, log):
-        if strength == 0:
-            return image
+    @torch.no_grad()
+    def apply_lut(self, device, image, lut, strength, log):
+        img = processing_utils.image_to_bchw(image, device)
+        table, domain = loading_utils.lut_to_tensors(lut, device)
 
-        # Apply the LUT
-        is_non_default_domain = not np.array_equal(lut.domain, np.array([[0., 0., 0.], [1., 1., 1.]]))
-        dom_scale = None
+        default_domain = torch.tensor([[0., 0., 0.], [1., 1., 1.]], device=device)
+        is_non_default_domain = not torch.equal(domain, default_domain)
 
-        im_array = image.copy()
-
+        graded = img
         if is_non_default_domain:
-            dom_scale = lut.domain[1] - lut.domain[0]
-            im_array = im_array * dom_scale + lut.domain[0]
+            dom_scale = (domain[1] - domain[0]).view(1, 3, 1, 1)
+            graded = graded * dom_scale + domain[0].view(1, 3, 1, 1)
         if log:
-            im_array = im_array ** (1/2.2)
+            graded = graded ** (1 / 2.2)
 
-        im_array = lut.apply(im_array)
+        graded = processing_utils.apply_lut(graded, table, domain)
 
         if log:
-            im_array = im_array ** (2.2)
+            graded = graded ** 2.2
         if is_non_default_domain:
-            im_array = (im_array - lut.domain[0]) / dom_scale
+            graded = (graded - domain[0].view(1, 3, 1, 1)) / dom_scale
 
         # Blend the original image and the LUT-applied image based on the strength
-        blended_image = (1 - strength) * image + strength * im_array
+        blended = (1 - strength) * img + strength * graded
 
-        return blended_image
- 
- 
+        return processing_utils.bchw_to_image(blended)
+
+
 # A dictionary that contains all nodes you want to export with their names
 # NOTE: names should be globally unique
 NODE_CLASS_MAPPINGS = {
@@ -519,7 +474,7 @@ NODE_CLASS_MAPPINGS = {
     "ProPostDepthMapBlur": ProPostDepthMapBlur,
     "ProPostApplyLUT": ProPostApplyLUT
 }
- 
+
 # A dictionary that contains the friendly/humanly readable titles for the nodes
 NODE_DISPLAY_NAME_MAPPINGS = {
     "ProPostVignette": "ProPost Vignette",
